@@ -22,7 +22,17 @@ message twice (it can happen after a crash) just overwrites the same point: no d
 A message that cannot be understood (not JSON, missing field) is rejected without
 requeue and logged: otherwise it would block the queue forever.
 
-Install:  pip install pika influxdb-client
+Anomaly filter: before storing, the temperature and the air humidity are checked by the
+two AI models (temperature_model.pkl and humidity_model.pkl). Each model looks at 3 numbers
+of ONE sensor: its previous 2 readings and the current one (the same inputs as the columns
+previous_2, previous_1, current of the training data). A value that the model calls
+"Anomaly" is NOT stored (the other values of the same reading still are) and is logged as a
+warning. The message is acknowledged anyway: an anomaly is an expected result, not an
+error, and putting it back in the queue would block the queue. Soil humidity has no model,
+so it is not checked. The previous readings are kept in memory: after a restart, the first
+2 readings of each sensor are only checked against the physical limits of the DHT11.
+
+Install:  pip install pika influxdb-client scikit-learn
 
 Configuration: environment variables, or a .env file next to this script
 (never commit .env: it holds the InfluxDB token).
@@ -39,17 +49,21 @@ Configuration: environment variables, or a .env file next to this script
     RABBITMQ_VHOST        virtual host                                 /
     RABBITMQ_EXCHANGE     exchange name (same as the simulator)        sensors
     RABBITMQ_QUEUE        queue to read (same as the simulator)        influx_ingest
+    MODEL_DIR             folder with the two .pkl model files         next to this script
 
 Stop it with Ctrl+C: messages not yet acknowledged simply stay in the queue.
 """
 
 import json
 import logging
+import math
 import os
 import time
 import warnings
+from collections import deque
 from datetime import datetime, timezone
 
+import joblib
 import pika
 from influxdb_client import InfluxDBClient, Point, WritePrecision
 from influxdb_client.client.write_api import SYNCHRONOUS
@@ -63,6 +77,12 @@ log = logging.getLogger("ingest")
 FIELDS = ("temperature", "humidity", "soil_humidity")
 NETWORK_ERRORS = (pika.exceptions.AMQPError, OSError)
 
+# The values checked by an AI model, and the file of each model.
+MODEL_FILES = {"temperature": "temperature_model.pkl", "humidity": "humidity_model.pkl"}
+# Physical limits of a DHT11 (0-50 C, 20-90 %RH). Used only while a sensor has fewer than
+# 2 previous readings, because the models need them.
+PHYSICAL_LIMITS = {"temperature": (0.0, 50.0), "humidity": (20.0, 90.0)}
+
 
 def describe(exc):
     """Short, one-line text for an exception."""
@@ -75,25 +95,85 @@ def describe(exc):
     return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
 
 
-def reading_to_point(reading, measurement):
-    """Turn one decoded JSON reading into an InfluxDB Point (raises on bad data)."""
-    point = Point(measurement).tag("sensor_id", str(reading["sensor_id"]))
-    for name in FIELDS:
-        point.field(name, float(reading[name]))
+def parse_reading(reading):
+    """Check one decoded JSON reading: returns (sensor_id, values, time). Raises on bad data."""
+    sensor_id = str(reading["sensor_id"])
+    values = {name: float(reading[name]) for name in FIELDS}
     stamp = reading.get("timestamp")
     if stamp:
         when = datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     else:
         when = datetime.now(timezone.utc)
+    return sensor_id, values, when
+
+
+def make_point(measurement, sensor_id, values, when):
+    """Build the InfluxDB Point holding only the values given."""
+    point = Point(measurement).tag("sensor_id", sensor_id)
+    for name, value in values.items():
+        point.field(name, value)
     return point.time(when, WritePrecision.S)
 
 
-class Ingester:
-    """The message callback: decode, write to InfluxDB, then ack (or nack)."""
+def load_models(directory):
+    """Load the two AI models. Stops with a clear message if one cannot be used."""
+    models = {}
+    for name, filename in MODEL_FILES.items():
+        path = os.path.join(directory, filename)
+        try:
+            model = joblib.load(path)
+            # Quick self-test: a broken model fails now, not in the middle of the stream.
+            model.predict([[22.0, 22.0, 22.0]])
+        except FileNotFoundError:
+            raise SystemExit(
+                f"Model file not found: {path}\n"
+                "Put the .pkl files next to this script, or set MODEL_DIR."
+            )
+        except Exception as exc:  # noqa: BLE001 - a bad pickle or version can raise anything
+            raise SystemExit(f"Cannot use the model {path}: {describe(exc)}")
+        models[name] = model
+        log.info("Loaded the %s model from %s", name, path)
+    return models
 
-    def __init__(self, write_point, measurement, max_backoff=10.0):
+
+class AnomalyDetector:
+    """Asks the AI model if a temperature / humidity value is an anomaly.
+
+    A model takes 3 numbers: the 2 previous readings of the same sensor and the current
+    one, like the columns previous_2, previous_1, current used to train it. So this class
+    keeps the last 2 readings of each sensor.
+    """
+
+    def __init__(self, models):
+        self.models = models
+        self.history = {}  # (sensor_id, "temperature" or "humidity") -> last 2 values
+
+    def is_anomaly(self, sensor_id, name, value):
+        """True if the value is an anomaly. Does not change the history (see remember)."""
+        if not math.isfinite(value):
+            return True  # nan / inf can never be a real measurement
+        past = self.history.get((sensor_id, name), ())
+        if len(past) < 2:
+            # Not enough history for the model: only check the physical limits.
+            low, high = PHYSICAL_LIMITS[name]
+            return not low <= value <= high
+        label = self.models[name].predict([[past[0], past[1], value]])[0]
+        return label == "Anomaly"
+
+    def remember(self, sensor_id, name, value):
+        """Add a value to the history of the sensor. Anomalies are remembered too: the
+        models were trained with the raw readings, anomalies included."""
+        if math.isfinite(value):
+            self.history.setdefault((sensor_id, name), deque(maxlen=2)).append(value)
+
+
+class Ingester:
+    """The message callback: decode, filter anomalies, write to InfluxDB, then ack (or nack)."""
+
+    def __init__(self, write_point, measurement, detector, max_backoff=10.0):
         self.write_point = write_point
         self.measurement = measurement
+        self.detector = detector
         self.max_backoff = max_backoff
         self.backoff = 1.0
         self.influx_down = False
@@ -102,15 +182,29 @@ class Ingester:
         # 1) Understand the message. A broken message can never succeed: drop it.
         try:
             reading = json.loads(body)
-            point = reading_to_point(reading, self.measurement)
+            sensor_id, values, when = parse_reading(reading)
         except (ValueError, KeyError, TypeError) as exc:
             log.error("Dropping unreadable message %r (%s)", body[:200], describe(exc))
             ch.basic_nack(method.delivery_tag, requeue=False)
             return
 
-        # 2) Store it. If InfluxDB fails, keep the message in RabbitMQ and retry.
+        # 2) Ask the AI models. Anomalous values are left out, the others are kept.
+        anomalies = [
+            name for name in MODEL_FILES
+            if self.detector.is_anomaly(sensor_id, name, values[name])
+        ]
+        good = {name: value for name, value in values.items() if name not in anomalies}
+        stamp = reading.get("timestamp", "now")
+        if anomalies:
+            log.warning(
+                "ANOMALY from %s, not stored: %s (%s)", sensor_id,
+                ", ".join(f"{name}={values[name]}" for name in anomalies), stamp,
+            )
+
+        # 3) Store the good values. If InfluxDB fails, keep the message in RabbitMQ and retry.
+        #    The history is not touched yet, so the retry gets exactly the same verdict.
         try:
-            self.write_point(point)
+            self.write_point(make_point(self.measurement, sensor_id, good, when))
         except Exception as exc:  # noqa: BLE001 - any write problem means "try again later"
             self.influx_down = True
             log.warning(
@@ -122,16 +216,17 @@ class Ingester:
             ch.basic_nack(method.delivery_tag, requeue=True)
             return
 
-        # 3) Only now is it safe for RabbitMQ to forget the message.
+        # 4) Only now is it safe for RabbitMQ to forget the message.
         ch.basic_ack(method.delivery_tag)
+        for name in MODEL_FILES:
+            self.detector.remember(sensor_id, name, values[name])
         if self.influx_down:
             log.info("InfluxDB is back: storing the backlog")
             self.influx_down = False
         self.backoff = 1.0
         log.info(
-            "stored %s T=%s H=%s soil=%s (%s)",
-            reading["sensor_id"], reading["temperature"], reading["humidity"],
-            reading["soil_humidity"], reading.get("timestamp", "now"),
+            "stored %s %s (%s)", sensor_id,
+            " ".join(f"{name}={value}" for name, value in good.items()), stamp,
         )
 
 
@@ -213,6 +308,8 @@ def main():
     bucket = os.getenv("INFLUXDB_BUCKET", "Distributed_project")
     url = os.getenv("INFLUXDB_URL", "http://localhost:8086")
     measurement = os.getenv("INFLUXDB_MEASUREMENT", "sensors")
+    model_dir = os.getenv("MODEL_DIR") or os.path.dirname(os.path.abspath(__file__))
+    detector = AnomalyDetector(load_models(model_dir))
 
     try:
         rabbit_port = int(os.getenv("RABBITMQ_PORT", "5672").strip() or "5672")
@@ -244,7 +341,7 @@ def main():
 
     log.info("Writing to InfluxDB %s (org %s, bucket %s)", url, org, bucket)
     try:
-        consume_forever(params, exchange, queue, Ingester(write_point, measurement))
+        consume_forever(params, exchange, queue, Ingester(write_point, measurement, detector))
     finally:
         client.close()
 
