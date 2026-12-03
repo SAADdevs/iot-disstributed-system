@@ -51,6 +51,7 @@ SENSOR_PREFIX = "esp32"   # devices are called esp32-01, esp32-02, ...
 TEMP_RANGE = (0.0, 50.0)
 HUM_RANGE = (20.0, 90.0)
 SOIL_RANGE = (0.0, 100.0)
+ANOMALY_PROBABILITY = 0.05  # Each air sensor has a 5% chance of an anomaly per reading.
 
 # Errors that mean "RabbitMQ is unreachable or the connection dropped".
 NETWORK_ERRORS = (pika.exceptions.AMQPError, OSError)
@@ -89,11 +90,25 @@ class SensorSim:
         if self.soil < 25.0 and random.random() < 0.05:
             self.soil = random.uniform(60.0, 80.0)
 
+        # Inject temperature and humidity anomalies independently at random times.
+        temp_anomaly = random.random() < ANOMALY_PROBABILITY
+        hum_anomaly = random.random() < ANOMALY_PROBABILITY
+
+        if temp_anomaly:
+            output_temp = round(random.uniform(85.0, 95.0), 1)
+        else:
+            output_temp = round(clamp(temp, *TEMP_RANGE), 1)
+
+        if hum_anomaly:
+            output_hum = random.choice([4.0, 6.0])
+        else:
+            output_hum = round(clamp(hum, *HUM_RANGE), 1)
+
         return {
             "sensor_id": self.sensor_id,
             "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "temperature": round(clamp(temp, *TEMP_RANGE), 1),
-            "humidity": round(clamp(hum, *HUM_RANGE), 1),
+            "temperature": output_temp,
+            "humidity": output_hum,
             "soil_humidity": round(clamp(self.soil, *SOIL_RANGE), 1),
         }
 
