@@ -41,7 +41,9 @@ services:
       - iot-network
 
   ingestion-service:
-    build: ./services/ingestion-service
+    build:
+      context: ./services/ingestion-service
+      dockerfile: Dockerfile.ingest
     container_name: iot-ingestion
     environment:
       INFLUXDB_URL: http://influxdb:8086
@@ -63,7 +65,9 @@ services:
       - iot-network
 
   simulator:
-    build: ./simulator
+    build:
+      context: ./simulator
+      dockerfile: Dockerfile.simulator
     container_name: iot-simulator
     environment:
       RABBITMQ_HOST: rabbitmq
@@ -99,6 +103,66 @@ services:
     depends_on:
       influxdb:
         condition: service_healthy
+    networks:
+      - iot-network
+
+  alert-service:
+    build: ./services/alert-service
+    container_name: iot-alert
+    environment:
+      # reads the measurements from InfluxDB...
+      INFLUXDB_URL: http://influxdb:8086
+      INFLUXDB_TOKEN: ${INFLUX_TOKEN}
+      INFLUXDB_ORG: ${INFLUX_ORG}
+      INFLUXDB_BUCKET: ${INFLUX_BUCKET}
+      INFLUXDB_MEASUREMENT: ${INFLUX_MEASUREMENT:-sensors}
+      # ...the thresholds from the REST API...
+      REST_API_URL: http://rest-api:3000
+      THRESHOLDS_REFRESH_SECONDS: ${THRESHOLDS_REFRESH_SECONDS:-30}
+      # ...and publishes the alerts to RabbitMQ
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USERNAME: ${RABBITMQ_USERNAME}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD}
+      # rules (see services/alert-service/README.md)
+      POLL_INTERVAL_SECONDS: ${ALERT_POLL_INTERVAL_SECONDS:-5}
+      ALERT_CONFIRM_READINGS: ${ALERT_CONFIRM_READINGS:-2}
+      ALERT_RESOLVE_READINGS: ${ALERT_RESOLVE_READINGS:-3}
+      ALERT_REPEAT_SECONDS: ${ALERT_REPEAT_SECONDS:-600}
+      FIRE_TEMPERATURE_C: ${FIRE_TEMPERATURE_C:-50}
+      FIRE_HUMIDITY_PCT: ${FIRE_HUMIDITY_PCT:-25}
+      FIRE_REQUIRE_LOW_HUMIDITY: ${FIRE_REQUIRE_LOW_HUMIDITY:-true}
+      FIRE_CONFIRM_READINGS: ${FIRE_CONFIRM_READINGS:-2}
+      FIRE_REPEAT_SECONDS: ${FIRE_REPEAT_SECONDS:-60}
+      SENSOR_OFFLINE_SECONDS: ${SENSOR_OFFLINE_SECONDS:-120}
+    depends_on:
+      influxdb:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      rest-api:
+        condition: service_started
+    restart: unless-stopped
+    networks:
+      - iot-network
+
+  notification-service:
+    build: ./services/notification-service
+    container_name: iot-notification
+    environment:
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USERNAME: ${RABBITMQ_USERNAME}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD}
+      # empty TELEGRAM_BOT_TOKEN = dry-run (messages are only written in the log)
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      NOTIFY_LANGUAGE: ${NOTIFY_LANGUAGE:-en}
+      NOTIFY_STARTUP_MESSAGE: ${NOTIFY_STARTUP_MESSAGE:-true}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
     networks:
       - iot-network
 
